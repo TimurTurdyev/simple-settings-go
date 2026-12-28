@@ -54,6 +54,13 @@ func newCache(options CacheOptions) *cache {
 	}
 }
 
+func (c *cache) recordDirectRead(n int) {
+	c.mu.Lock()
+	c.stats.Misses += uint64(n)
+	c.stats.Loads++
+	c.mu.Unlock()
+}
+
 // Stats expires old entries and returns the counters for this store.
 func (s *Store) Stats() Stats {
 	c := s.cache

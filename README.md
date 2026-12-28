@@ -59,7 +59,7 @@ writers set a busy timeout on each connection.
 Use `Key[Delivery]` with ordinary JSON tags. A key is replaced in full.
 A new field starts at its Go zero value. An older reader can still read
 the fields it knows. Before replacing existing values, the store checks
-their shape in one extra query and refuses to discard unknown fields.
+only the keys being replaced and refuses to discard unknown fields.
 An explicit reset clears the entire value.
 
 The codec uses `encoding/json/v2` with case-sensitive field names.
@@ -73,10 +73,16 @@ It runs on reads and on both sides of the JSON round trip before a write.
 
 ## Cache limits
 
-Omit `WithCache` to skip retention. With caching enabled, `LoadMany`
-fetches all missing groups together. Concurrent readers can share a
-query. A failed batch leaves every destination untouched. Different
+Without `WithCache`, each call issues its own SELECT for the exact keys
+requested. Use this mode to reload a form after another process saves it.
+With caching enabled, `LoadMany` fetches missing groups in full.
+Concurrent readers share pending queries in this mode. Different cached
 groups may reflect different points in time.
+
+A SELECT takes up to 999 parameters. One statement can read 998 keys in
+one group, 499 pairs across groups, or 999 complete groups. Larger reads
+use multiple statements and can span different points in time. A failed
+read leaves every destination untouched. Writes always commit together.
 
 `MaxBytes` budgets retained JSON, names and estimated overhead. The
 least recently used group goes first. A group larger than the budget

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -54,37 +55,88 @@ func (s *Store) param(n int) string {
 	return "?"
 }
 
+// Bound statement size across drivers and fit older SQLite builds.
+const maxParams = 999
+
 func (s *Store) readGroups(ctx context.Context, names []string) (groups, error) {
 	result := make(groups, len(names))
-	args := make([]any, len(names))
-	placeholders := make([]string, len(names))
-	for i, name := range names {
-		args[i] = name
-		placeholders[i] = s.param(i + 1)
-		result[name] = make(group)
+	for batch := range slices.Chunk(names, maxParams) {
+		args := make([]any, len(batch))
+		params := make([]string, len(batch))
+		for i, name := range batch {
+			args[i] = name
+			params[i] = s.param(i + 1)
+		}
+		if err := s.selectRows(ctx, result, "group_name IN ("+strings.Join(params, ",")+")", args); err != nil {
+			return nil, err
+		}
 	}
-	query := "SELECT group_name, key_name, payload, version FROM app_settings WHERE group_name IN (" + strings.Join(placeholders, ",") + ")"
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	return result, nil
+}
+
+func (s *Store) readKeys(ctx context.Context, keys []id) (groups, error) {
+	result := make(groups)
+	sameGroup := !slices.ContainsFunc(keys, func(k id) bool { return k.group != keys[0].group })
+	limit := maxParams / 2
+	if sameGroup {
+		limit = maxParams - 1
+	}
+	for batch := range slices.Chunk(keys, limit) {
+		where, args := s.keyFilter(batch, sameGroup)
+		if err := s.selectRows(ctx, result, where, args); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func (s *Store) keyFilter(keys []id, sameGroup bool) (string, []any) {
+	params := make([]string, len(keys))
+	if sameGroup {
+		args := make([]any, len(keys)+1)
+		args[0] = keys[0].group
+		for i, k := range keys {
+			params[i] = s.param(i + 2)
+			args[i+1] = k.name
+		}
+		return "group_name=" + s.param(1) + " AND key_name IN (" + strings.Join(params, ",") + ")", args
+	}
+	// Match exact pairs so a/x and b/y never fetch a/y or b/x.
+	prefix := "(group_name,key_name) IN ("
+	if s.dialect == SQLite {
+		prefix += "VALUES "
+	}
+	args := make([]any, 0, 2*len(keys))
+	for i, k := range keys {
+		params[i] = "(" + s.param(2*i+1) + "," + s.param(2*i+2) + ")"
+		args = append(args, k.group, k.name)
+	}
+	return prefix + strings.Join(params, ",") + ")", args
+}
+
+func (s *Store) selectRows(ctx context.Context, result groups, where string, args []any) error {
+	const query = "SELECT group_name, key_name, payload, version FROM app_settings WHERE "
+	rows, err := s.db.QueryContext(ctx, query+where, args...)
 	if err != nil {
-		return nil, fmt.Errorf("settings: load: %w", err)
+		return fmt.Errorf("settings: load: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var name, key string
 		var raw sql.NullString
 		var version int64
 		if err := rows.Scan(&name, &key, &raw, &version); err != nil {
-			return nil, fmt.Errorf("settings: scan: %w", err)
+			return fmt.Errorf("settings: scan: %w", err)
 		}
 		if result[name] == nil {
-			return nil, fmt.Errorf("settings: unexpected group %q", name)
+			result[name] = make(group)
 		}
 		result[name][key] = record{raw.String, version}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("settings: rows: %w", err)
+		return fmt.Errorf("settings: rows: %w", err)
 	}
-	return result, nil
+	return nil
 }
 
 func (s *Store) write(ctx context.Context, tx *sql.Tx, w write) error {

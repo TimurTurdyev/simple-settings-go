@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,10 +17,32 @@ import (
 type counter struct {
 	driver.Driver
 	reads atomic.Int32
+	rows  atomic.Int32
+	pause atomic.Pointer[barrier]
 }
+
+type barrier struct{ ready, release chan struct{} }
+
 type connection struct {
 	driver.Conn
-	reads *atomic.Int32
+	stats *counter
+}
+
+type countedRows struct {
+	driver.Rows
+	stats *counter
+}
+
+func (r countedRows) Next(values []driver.Value) error {
+	if err := r.Rows.Next(values); err != nil {
+		return err
+	}
+	r.stats.rows.Add(1)
+	if pause := r.stats.pause.Swap(nil); pause != nil {
+		close(pause.ready)
+		<-pause.release
+	}
+	return nil
 }
 
 func (c *counter) Open(dsn string) (driver.Conn, error) {
@@ -27,17 +50,93 @@ func (c *counter) Open(dsn string) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &connection{conn, &c.reads}, nil
+	return &connection{conn, c}, nil
 }
 
 func (c *connection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	c.reads.Add(1)
-	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	c.stats.reads.Add(1)
+	rows, err := c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	if err != nil {
+		return nil, err
+	}
+	return countedRows{rows, c.stats}, nil
 }
 
 var counted = &counter{Driver: &sqlite.Driver{}}
 
 func init() { sql.Register("counted-sqlite", counted) }
+
+func TestUncachedReadAfterCommit(t *testing.T) {
+	dsn := "file:" + filepath.Join(t.TempDir(), "reads.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(3000)"
+	reader := open(t, "counted-sqlite", dsn, settings.SQLite)
+	writer := open(t, "sqlite", dsn, settings.SQLite)
+	k := settings.Key[bool]{Name: "open"}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := writer.Apply(ctx, k.Set(0, true)); err != nil {
+		t.Fatal(err)
+	}
+
+	pause := &barrier{make(chan struct{}), make(chan struct{})}
+	counted.pause.Store(pause)
+	defer counted.pause.Store(nil)
+	first := make(chan error, 1)
+	go func() {
+		v, err := k.Load(ctx, reader)
+		if err == nil && (!v.Value || v.Version != 1) {
+			err = fmt.Errorf("first read: %+v", v)
+		}
+		first <- err
+	}()
+	defer func() {
+		close(pause.release)
+		if err := <-first; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-pause.ready:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := writer.Apply(ctx, k.Set(1, false)); err != nil {
+		t.Fatal(err)
+	}
+	second, err := k.Load(ctx, reader)
+	if err != nil || second.Version != 2 || second.Value || reader.Stats().Shared != 0 {
+		t.Fatal(second, err, reader.Stats())
+	}
+}
+
+func TestSelectedRows(t *testing.T) {
+	ctx := t.Context()
+	s := open(t, "counted-sqlite", ":memory:", settings.SQLite)
+	ax := settings.Key[int]{Group: "a", Name: "x"}
+	ay := settings.Key[int]{Group: "a", Name: "y"}
+	bx := settings.Key[int]{Group: "b", Name: "x"}
+	by := settings.Key[int]{Group: "b", Name: "y"}
+	if err := s.Apply(ctx, ax.Set(0, 1), ay.Set(0, 2), bx.Set(0, 3), by.Set(0, 4)); err != nil {
+		t.Fatal(err)
+	}
+	var x, y, again settings.Snapshot[int]
+	counted.reads.Store(0)
+	counted.rows.Store(0)
+	if err := s.LoadMany(ctx, ax.Into(&x), by.Into(&y), ax.Into(&again)); err != nil {
+		t.Fatal(err)
+	}
+	if x.Value != 1 || y.Value != 4 || again != x || counted.reads.Load() != 1 || counted.rows.Load() != 2 {
+		t.Errorf("selected %v %v %v, queries=%d rows=%d", x, y, again, counted.reads.Load(), counted.rows.Load())
+	}
+	counted.reads.Store(0)
+	counted.rows.Store(0)
+	fresh := settings.Key[int]{Group: "b", Name: "new"}
+	if err := s.Apply(ctx, ax.Set(1, 5), ay.Reset(1), fresh.Set(0, 6)); err != nil {
+		t.Fatal(err)
+	}
+	if counted.reads.Load() != 1 || counted.rows.Load() != 1 {
+		t.Errorf("preflight queries=%d rows=%d", counted.reads.Load(), counted.rows.Load())
+	}
+}
 
 func TestReadCount(t *testing.T) {
 	ctx := context.Background()

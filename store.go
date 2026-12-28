@@ -47,12 +47,12 @@ func New(db *sql.DB, dialect Dialect, options ...Option) (*Store, error) {
 	return &Store{db: db, dialect: dialect, cache: newCache(config)}, nil
 }
 
-// LoadMany reads missing groups together. It updates destinations only if every key succeeds.
+// LoadMany updates destinations only after every requested key succeeds.
 func (s *Store) LoadMany(ctx context.Context, targets ...Target) error {
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil || len(targets) == 0 {
 		return err
 	}
-	names := make([]string, 0, len(targets))
+	var names []string
 	seen := make(map[string]bool)
 	for _, t := range targets {
 		if err := t.id.check(); err != nil {
@@ -63,13 +63,13 @@ func (s *Store) LoadMany(ctx context.Context, targets ...Target) error {
 			seen[t.id.group] = true
 		}
 	}
-	groups, err := s.cache.load(ctx, names, s.readGroups)
+	data, err := s.load(ctx, targets, names)
 	if err != nil {
 		return err
 	}
 	assignments := make([]func(), 0, len(targets))
 	for _, t := range targets {
-		assign, err := t.stage(groups[t.id.group][t.id.name])
+		assign, err := t.stage(data[t.id.group][t.id.name])
 		if err != nil {
 			return t.id.wrap(err)
 		}
@@ -81,96 +81,103 @@ func (s *Store) LoadMany(ctx context.Context, targets ...Target) error {
 	return nil
 }
 
+func (s *Store) load(ctx context.Context, targets []Target, names []string) (groups, error) {
+	if s.cache.options.MaxBytes > 0 {
+		return s.cache.load(ctx, names, s.readGroups)
+	}
+	// An earlier in-flight query can predate a commit by a different store.
+	keys := make([]id, 0, len(targets))
+	seen := make(map[id]bool)
+	for _, t := range targets {
+		if !seen[t.id] {
+			keys = append(keys, t.id)
+			seen[t.id] = true
+		}
+	}
+	s.cache.recordDirectRead(len(names))
+	return s.readKeys(ctx, keys)
+}
+
 type write struct {
 	id
 	version int64
 	raw     string
 }
 
+type batch struct {
+	writes       []write
+	groups       map[string]bool
+	replacements []Change
+}
+
 // Apply commits all changes together. Each successful Set or Reset increments the key's version.
-func (s *Store) Apply(ctx context.Context, changes ...Change) (err error) {
+func (s *Store) Apply(ctx context.Context, changes ...Change) error {
 	if err := ctx.Err(); err != nil || len(changes) == 0 {
 		return err
 	}
-	writes := make([]write, 0, len(changes))
-	seen := make(map[id]bool)
-	groups := make(map[string]bool)
-	for _, change := range changes {
-		key := change.id
-		if err := key.check(); err != nil {
-			return err
-		}
-		if seen[key] {
-			return key.wrap(errors.New("duplicate change"))
-		}
-		if change.version < 0 || change.version == math.MaxInt64 {
-			return key.wrap(errors.New("invalid version"))
-		}
-		seen[key] = true
-		raw, err := change.prepare()
-		if err != nil {
-			return key.wrap(err)
-		}
-		writes = append(writes, write{key, change.version, raw})
-		groups[key.group] = true
-	}
-
-	committing := false
-	defer func() {
-		// A conflict reveals a stale group. A lost commit response leaves the outcome unknown.
-		if committing || errors.Is(err, ErrConflict) {
-			s.cache.invalidate(groups)
-		}
-	}()
-	if err := s.checkReplacements(ctx, changes); err != nil {
+	b, err := prepareBatch(changes)
+	if err != nil {
 		return err
 	}
-	// Acquire row locks in the same order for overlapping batches.
-	slices.SortFunc(writes, func(a, b write) int {
+	err = s.checkReplacements(ctx, b.replacements)
+	if err == nil {
+		err = s.commit(ctx, b)
+	}
+	if errors.Is(err, ErrConflict) {
+		s.cache.invalidate(b.groups)
+	}
+	return err
+}
+
+func prepareBatch(changes []Change) (batch, error) {
+	b := batch{writes: make([]write, 0, len(changes)), groups: make(map[string]bool)}
+	seen := make(map[id]bool)
+	for _, c := range changes {
+		if err := c.id.check(); err != nil {
+			return batch{}, err
+		}
+		if seen[c.id] {
+			return batch{}, c.id.wrap(errors.New("duplicate change"))
+		}
+		if c.version < 0 || c.version == math.MaxInt64 {
+			return batch{}, c.id.wrap(errors.New("invalid version"))
+		}
+		seen[c.id] = true
+		raw, err := c.prepare()
+		if err != nil {
+			return batch{}, c.id.wrap(err)
+		}
+		b.writes = append(b.writes, write{c.id, c.version, raw})
+		b.groups[c.id.group] = true
+		if c.version > 0 && c.compatible != nil {
+			b.replacements = append(b.replacements, c)
+		}
+	}
+	// Overlapping transactions must lock rows in the same order.
+	slices.SortFunc(b.writes, func(a, b write) int {
 		if a.group != b.group {
 			return strings.Compare(a.group, b.group)
 		}
 		return strings.Compare(a.name, b.name)
 	})
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("settings: begin: %w", err)
-	}
-	defer tx.Rollback()
-	for _, w := range writes {
-		if err := s.write(ctx, tx, w); err != nil {
-			return w.id.wrap(err)
-		}
-	}
-	committing = true
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("settings: commit: %w", err)
-	}
-	return nil
+	return b, nil
 }
 
-// Check the stored shape even when the caller supplied a version without calling Load.
+// Check the stored shape even if the caller supplied a version without calling Load.
 func (s *Store) checkReplacements(ctx context.Context, changes []Change) error {
-	var names []string
-	seen := make(map[string]bool)
-	for _, c := range changes {
-		if c.version > 0 && c.compatible != nil && !seen[c.id.group] {
-			names = append(names, c.id.group)
-			seen[c.id.group] = true
-		}
-	}
-	if len(names) == 0 {
+	if len(changes) == 0 {
 		return nil
 	}
-	groups, err := s.readGroups(ctx, names)
+	keys := make([]id, len(changes))
+	for i, c := range changes {
+		keys[i] = c.id
+	}
+	data, err := s.readKeys(ctx, keys)
 	if err != nil {
 		return err
 	}
 	for _, c := range changes {
-		if c.version == 0 || c.compatible == nil {
-			continue
-		}
-		r := groups[c.id.group][c.id.name]
+		r := data[c.id.group][c.id.name]
 		if r.version != c.version {
 			return c.id.wrap(ErrConflict)
 		}
@@ -179,6 +186,26 @@ func (s *Store) checkReplacements(ctx context.Context, changes []Change) error {
 				return c.id.wrap(err)
 			}
 		}
+	}
+	return nil
+}
+
+func (s *Store) commit(ctx context.Context, b batch) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("settings: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, w := range b.writes {
+		if err := s.write(ctx, tx, w); err != nil {
+			return w.wrap(err)
+		}
+	}
+	err = tx.Commit()
+	// A lost commit response leaves the outcome unknown.
+	s.cache.invalidate(b.groups)
+	if err != nil {
+		return fmt.Errorf("settings: commit: %w", err)
 	}
 	return nil
 }

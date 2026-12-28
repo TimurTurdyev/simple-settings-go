@@ -65,6 +65,36 @@ func TestStore(t *testing.T) {
 	t.Run("validate serialized value", db.validation)
 	t.Run("competing insert and reversed updates", db.concurrentWrites)
 	t.Run("dynamic numbers", db.numbers)
+	t.Run("large mixed batches", db.largeRead)
+}
+
+func (db stores) largeRead(t *testing.T) {
+	ctx := t.Context()
+	first := settings.Key[int]{Group: db.group, Name: "batch"}
+	last := settings.Key[int]{Group: db.group + "-extra", Name: "batch"}
+	if err := db.cached.Apply(ctx, first.Set(0, 7), last.Set(0, 9)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.cached.Apply(ctx, first.Set(1, 8), last.Set(1, 10)); err != nil {
+		t.Fatal(err)
+	}
+	var left, right settings.Snapshot[int]
+	targets := []settings.Target{first.Into(&left)}
+	for i := range 498 {
+		missing := settings.Key[int]{Group: last.Group, Name: fmt.Sprintf("missing-%d", i)}
+		targets = append(targets, missing.Into(new(settings.Snapshot[int])))
+	}
+	if err := db.direct.LoadMany(ctx, targets...); err != nil || left.Value != 8 {
+		t.Fatal(left, err)
+	}
+	left.Value = 99
+	wrong := settings.Key[string]{Group: last.Group, Name: last.Name}
+	if err := db.direct.LoadMany(ctx, append(targets, wrong.Into(new(settings.Snapshot[string])))...); err == nil || left.Value != 99 {
+		t.Fatal("late failure changed a destination", left, err)
+	}
+	if err := db.direct.LoadMany(ctx, append(targets, last.Into(&right))...); err != nil || left.Value != 8 || right.Value != 10 {
+		t.Fatal(left, right, err)
+	}
 }
 
 func (db stores) reset(t *testing.T) {
