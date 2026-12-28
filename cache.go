@@ -1,0 +1,244 @@
+package settings
+
+import (
+	"container/list"
+	"context"
+	"strings"
+	"sync"
+	"time"
+)
+
+// CacheOptions limits the estimated size of retained groups. Zero durations disable expiry.
+type CacheOptions struct {
+	MaxBytes int64
+	TTL      time.Duration
+	MaxIdle  time.Duration
+}
+
+// Stats counts group lookups. Loads counts read batches, excluding write preconditions.
+type Stats struct {
+	Hits, Misses, Shared, Loads, Evictions uint64
+	Groups                                 int
+	Bytes                                  int64
+}
+
+type entry struct {
+	name              string
+	values            group
+	cost              int64
+	created, accessed time.Time
+	recent, age       *list.Element
+}
+
+type flight struct {
+	done     chan struct{}
+	values   group
+	err      error
+	canceled bool
+}
+
+type cache struct {
+	mu          sync.Mutex
+	options     CacheOptions
+	now         func() time.Time
+	entries     map[string]*entry
+	pending     map[string]*flight
+	recent, age list.List
+	stats       Stats
+}
+
+func newCache(options CacheOptions) *cache {
+	return &cache{
+		options: options, now: time.Now,
+		entries: make(map[string]*entry), pending: make(map[string]*flight),
+	}
+}
+
+// Stats expires old entries and returns the counters for this store.
+func (s *Store) Stats() Stats {
+	c := s.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.expire(c.now())
+	return c.stats
+}
+
+// Invalidate forgets a group, including any load started before invalidation.
+func (s *Store) Invalidate(name string) {
+	s.cache.invalidate(map[string]bool{groupName(name): true})
+}
+
+func (c *cache) invalidate(names map[string]bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name := range names {
+		delete(c.pending, name)
+		if e := c.entries[name]; e != nil {
+			c.remove(e)
+		}
+	}
+}
+
+// Flush drops all cached groups and detaches pending reads. Counters are cumulative.
+func (s *Store) Flush() {
+	c := s.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.entries)
+	clear(c.pending)
+	c.age.Init()
+	c.recent.Init()
+	c.stats.Bytes = 0
+	c.stats.Groups = 0
+}
+
+func (c *cache) remove(e *entry) {
+	delete(c.entries, e.name)
+	c.recent.Remove(e.recent)
+	c.age.Remove(e.age)
+	c.stats.Groups--
+	c.stats.Bytes -= e.cost
+}
+
+func (c *cache) evict(e *entry) {
+	c.remove(e)
+	c.stats.Evictions++
+}
+
+func (c *cache) expire(now time.Time) {
+	for c.options.TTL > 0 && c.age.Len() > 0 {
+		e := c.age.Back().Value.(*entry)
+		if now.Sub(e.created) < c.options.TTL {
+			break
+		}
+		c.evict(e)
+	}
+	for c.options.MaxIdle > 0 && c.recent.Len() > 0 {
+		e := c.recent.Back().Value.(*entry)
+		if now.Sub(e.accessed) < c.options.MaxIdle {
+			break
+		}
+		c.evict(e)
+	}
+}
+
+func groupCost(name string, values group) int64 {
+	// Estimate map, list and string overhead, including empty groups and reset keys.
+	cost := int64(256 + len(name))
+	for k, v := range values {
+		cost += int64(96 + len(k) + len(v.raw))
+	}
+	return cost
+}
+
+func (c *cache) keep(name string, values group, now time.Time) {
+	if c.options.MaxBytes == 0 {
+		return
+	}
+	cost := groupCost(name, values)
+	if cost > c.options.MaxBytes {
+		return
+	}
+	for c.stats.Bytes > c.options.MaxBytes-cost {
+		c.evict(c.recent.Back().Value.(*entry))
+	}
+	// A short group name may be a slice of a much larger request string.
+	name = strings.Clone(name)
+	e := &entry{name: name, values: values, cost: cost, created: now, accessed: now}
+	e.recent = c.recent.PushFront(e)
+	e.age = c.age.PushFront(e)
+	c.entries[name] = e
+	c.stats.Groups++
+	c.stats.Bytes += cost
+}
+
+type readFunc func(context.Context, []string) (groups, error)
+
+func (c *cache) load(ctx context.Context, names []string, read readFunc) (groups, error) {
+	result := make(groups, len(names))
+	for len(names) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		own, waiting := c.claim(names, result)
+		if len(own) > 0 {
+			batch, err := read(ctx, own)
+			c.complete(own, waiting, batch, err, ctx.Err() != nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+		names = nil
+		for name, f := range waiting {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-f.done:
+				if f.err != nil {
+					// A canceled leader must not cancel other callers.
+					if f.canceled {
+						names = append(names, name)
+						continue
+					}
+					return nil, f.err
+				}
+				result[name] = f.values
+			}
+		}
+	}
+	return result, nil
+}
+
+func (c *cache) claim(names []string, result groups) ([]string, map[string]*flight) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	c.expire(now)
+	var own []string
+	var waiting map[string]*flight
+	for _, name := range names {
+		if e := c.entries[name]; e != nil {
+			c.stats.Hits++
+			e.accessed = now
+			c.recent.MoveToFront(e.recent)
+			result[name] = e.values
+			continue
+		}
+		c.stats.Misses++
+		if waiting == nil {
+			waiting = make(map[string]*flight)
+		}
+		if f := c.pending[name]; f != nil {
+			c.stats.Shared++
+			waiting[name] = f
+			continue
+		}
+		f := &flight{done: make(chan struct{})}
+		c.pending[name] = f
+		waiting[name] = f
+		own = append(own, name)
+	}
+	if len(own) > 0 {
+		c.stats.Loads++
+	}
+	return own, waiting
+}
+
+func (c *cache) complete(own []string, waiting map[string]*flight, batch groups, err error, canceled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	c.expire(now)
+	for _, name := range own {
+		f := waiting[name]
+		f.values, f.err, f.canceled = batch[name], err, canceled
+		// A writer may have detached this read and started a new one for the same group.
+		if c.pending[name] == f {
+			delete(c.pending, name)
+			if err == nil {
+				c.keep(name, f.values, now)
+			}
+		}
+		close(f.done)
+	}
+}
