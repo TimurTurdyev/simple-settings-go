@@ -1,0 +1,13 @@
+.PHONY: check example
+
+check:
+	@test -z "$$(gofmt -l .)" || { gofmt -l .; exit 1; }
+	go mod tidy -diff
+	go vet ./...
+	go test -race -count=1 ./...
+	cd integration && go mod tidy -diff
+	cd integration && go vet ./...
+	cd integration && go test -race -count=1 ./...
+
+example:
+	cd integration && go run ./example

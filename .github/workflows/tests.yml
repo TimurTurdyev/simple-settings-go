@@ -1,0 +1,71 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: integration/go.sum
+      - run: make check
+      - run: make example
+
+  database:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - image: postgres:18
+            port: 5432
+            health: pg_isready -U postgres -d settings_test
+            postgres: postgres://postgres:local@127.0.0.1:5432/settings_test?sslmode=disable
+          - image: mysql:8.4
+            port: 3306
+            health: mysqladmin ping -h 127.0.0.1 --silent
+            mysql: tester:local@tcp(127.0.0.1:3306)/settings_test?clientFoundRows=true
+    services:
+      db:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_DB: settings_test
+          POSTGRES_PASSWORD: local
+          MYSQL_DATABASE: settings_test
+          MYSQL_USER: tester
+          MYSQL_PASSWORD: local
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+        ports:
+          - ${{ matrix.port }}:${{ matrix.port }}
+        options: >-
+          --cpus=2 --memory=1g
+          --health-cmd="${{ matrix.health }}"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: integration/go.sum
+      - run: go test -race -count=1 -v -run '^TestStore$' .
+        working-directory: integration
+        env:
+          SETTINGS_TEST_POSTGRES: ${{ matrix.postgres }}
+          SETTINGS_TEST_MYSQL: ${{ matrix.mysql }}
