@@ -1,23 +1,37 @@
-# Simple Settings for Go
+<p align="center">
+  <img src="art/gopher.webp" width="184" height="184" alt="A Go gopher adjusting three sliders">
+</p>
 
-Store a flag, a list or a struct in SQL. Read a whole form in one query.
-Save only the fields the user edited. Each key has its own version.
+<h1 align="center">Simple Settings for Go</h1>
+
+<p align="center"><a href="README.ru.md">По-русски</a> · <a href="integration/example/main.go">SQLite example</a></p>
+
+Store flags, lists and structs in SQL. Read a form in one query and save
+the edited fields together. Each key has its own version, so two people
+can change different settings without overwriting each other's work.
+
+## Install
+
+```sh
+go get github.com/TimurTurdyev/simple-settings-go
+```
 
 Go 1.27 or later. Bring a `*sql.DB` and your driver for PostgreSQL, MySQL 8
 or SQLite with `json_valid`. The library has no third-party dependencies.
 
 ## Try it
 
-Run `cd integration && go run ./example` from this checkout.
+Run `make example` from a checkout, or `cd integration && go run ./example`.
 The [example](integration/example/main.go) opens an in-memory database.
 Watch the read count stay at 2 when the shop page loads again. Resetting
 the flag brings back the default and advances its version to 2.
 
 ## Read and write
 
-Import `github.com/TimurTurdyev/simple-settings-go` as `settings`.
-Call `store.CreateTable(ctx)` once to create `app_settings`.
-Reuse the store across requests. The application owns the connection pool.
+Import `settings "github.com/TimurTurdyev/simple-settings-go"`.
+Create the store once and reuse it across requests. The application
+owns the connection pool. Choose `settings.Postgres`, `settings.MySQL`
+or `settings.SQLite` to match your driver.
 
 ```go
 store, err := settings.New(db, settings.Postgres, settings.WithCache(settings.CacheOptions{
@@ -28,7 +42,15 @@ store, err := settings.New(db, settings.Postgres, settings.WithCache(settings.Ca
 if err != nil {
     return err
 }
+if err := store.CreateTable(ctx); err != nil {
+    return err
+}
+```
 
+`CreateTable` creates `app_settings` if needed. You can run this step in
+a migration. For a shop form, load the name and order status together.
+
+```go
 title := settings.Key[string]{Group: "shop", Name: "title"}
 orders := settings.Key[bool]{
     Group: "shop", Name: "open",
@@ -99,6 +121,9 @@ each one. `store.Flush()` clears the local cache.
 
 ## Tests
 
+Run `make check` from the repository root to check formatting, module
+files and both test suites. To run the suites directly, use these commands.
+
 ```sh
 go vet ./... && go test -race ./...
 cd integration
@@ -109,3 +134,9 @@ Integration tests default to temporary SQLite databases. To test another
 engine, set either `SETTINGS_TEST_POSTGRES` (pgx DSN) or `SETTINGS_TEST_MYSQL`
 (go-sql-driver/mysql DSN) and run `go test -count=1 -run '^TestStore$' .`
 in `integration`. Use a disposable database. Tests leave rows behind.
+
+## Artwork
+
+The [settings gopher](art/gopher.webp) is a new drawing with a slider
+panel, adapted from the [Go Gopher](https://go.dev/brand) by Renee French
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
