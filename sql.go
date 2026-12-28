@@ -121,10 +121,10 @@ func (s *Store) selectRows(ctx context.Context, result groups, where string, arg
 		return fmt.Errorf("settings: load: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+	var name, key string
+	var raw sql.NullString
+	var version int64
 	for rows.Next() {
-		var name, key string
-		var raw sql.NullString
-		var version int64
 		if err := rows.Scan(&name, &key, &raw, &version); err != nil {
 			return fmt.Errorf("settings: scan: %w", err)
 		}

@@ -22,7 +22,11 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			log.Print(err)
+		}
+	}()
 	db.SetMaxOpenConns(1)
 
 	store, err := settings.New(db, settings.SQLite, settings.WithCache(settings.CacheOptions{
