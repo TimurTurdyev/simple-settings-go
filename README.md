@@ -66,6 +66,9 @@ The codec uses `encoding/json/v2` with case-sensitive field names.
 Numbers in `any` (including nested maps and slices) decode as
 `encoding/json.Number`. Use `n.Int64()` for an ID or `n.Float64()` for
 a measurement. Concrete fields such as `int64` keep their declared type.
+For dynamic values, use `any` or an alias (`type Value = any`). A distinct
+interface (`type Value any`) uses the standard float64 conversion and
+can round large integers.
 Custom decoders handle their own unknown fields. Nil slices and maps
 encode as null, durations as nanoseconds. Return fresh maps and slices
 from `Default`. Keep `Validate func(T) error` free of side effects.

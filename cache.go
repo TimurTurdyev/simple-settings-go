@@ -51,7 +51,7 @@ type cache struct {
 func newCache(options CacheOptions) *cache {
 	return &cache{
 		options: options, now: time.Now,
-		entries: make(map[string]*entry), pending: make(map[string]*flight),
+		entries: make(map[string]*entry),
 	}
 }
 
@@ -83,7 +83,7 @@ func (c *cache) invalidate(names map[string]bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for name := range names {
-		delete(c.pending, name)
+		c.detach(name)
 		if e := c.entries[name]; e != nil {
 			c.remove(e)
 		}
@@ -96,11 +96,19 @@ func (s *Store) Flush() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries = make(map[string]*entry)
-	c.pending = make(map[string]*flight)
+	c.pending = nil
 	c.age.Init()
 	c.recent.Init()
 	c.stats.Bytes = 0
 	c.stats.Groups = 0
+}
+
+func (c *cache) detach(name string) {
+	delete(c.pending, name)
+	// Release the backing table after a burst of concurrent misses.
+	if len(c.pending) == 0 {
+		c.pending = nil
+	}
 }
 
 func (c *cache) remove(e *entry) {
@@ -229,6 +237,9 @@ func (c *cache) claim(names []string, result groups) ([]string, map[string]*flig
 			continue
 		}
 		f := &flight{done: make(chan struct{})}
+		if c.pending == nil {
+			c.pending = make(map[string]*flight)
+		}
 		c.pending[name] = f
 		waiting[name] = f
 		own = append(own, name)
@@ -256,7 +267,7 @@ func (c *cache) complete(own []string, waiting map[string]*flight, batch groups,
 		f := waiting[name]
 		// A writer may have detached this read and started a new one for the same group.
 		if c.pending[name] == f {
-			delete(c.pending, name)
+			c.detach(name)
 			if err == nil {
 				c.keep(name, f, now)
 			}
