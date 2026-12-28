@@ -77,5 +77,9 @@ settings.WithCache(settings.CacheOptions{
 
 [Подробнее о кеше](README.md#cache-limits) · [Структуры](README.md#structs) · [Тесты](README.md#tests)
 
+## Лицензия и иллюстрация
+
+Код распространяется под лицензией [Apache-2.0](LICENSE). Сведения об авторах в [NOTICE](NOTICE).
+
 Гофер с ползунками нарисован по мотивам [Go Gopher](https://go.dev/brand) Рене Френч
 ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).

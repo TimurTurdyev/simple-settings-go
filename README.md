@@ -135,7 +135,9 @@ engine, set either `SETTINGS_TEST_POSTGRES` (pgx DSN) or `SETTINGS_TEST_MYSQL`
 (go-sql-driver/mysql DSN) and run `go test -count=1 -run '^TestStore$' .`
 in `integration`. Use a disposable database. Tests leave rows behind.
 
-## Artwork
+## License and artwork
+
+The code is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for credits.
 
 The [settings gopher](art/gopher.webp) is a new drawing with a slider
 panel, adapted from the [Go Gopher](https://go.dev/brand) by Renee French
