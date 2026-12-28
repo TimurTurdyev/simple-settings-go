@@ -4,7 +4,9 @@ package settings
 import (
 	"context"
 	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -12,6 +14,7 @@ import (
 )
 
 // Key describes one independently versioned value. Empty Group means "global".
+// JSON numbers decoded into any use encoding/json.Number to preserve precision.
 type Key[T any] struct {
 	Group    string
 	Name     string
@@ -82,7 +85,20 @@ func (k Key[T]) check(value T) error {
 	return nil
 }
 
-var wire = json.JoinOptions(json.FormatNilMapAsNull(true), json.FormatNilSliceAsNull(true), jsonv1.FormatDurationAsNano(true))
+var wire = json.JoinOptions(
+	json.FormatNilMapAsNull(true),
+	json.FormatNilSliceAsNull(true),
+	jsonv1.FormatDurationAsNano(true),
+	json.WithUnmarshalers(json.UnmarshalFromFunc(preserveNumber)),
+)
+
+func preserveNumber(d *jsontext.Decoder, dst *any) error {
+	if d.PeekKind() == jsontext.KindNumber {
+		*dst = jsonv1.Number("")
+	}
+	// Let the standard decoder fill the selected type, including nested values.
+	return errors.ErrUnsupported
+}
 
 func decode[T any](raw string, strict bool) (T, error) {
 	var v T
