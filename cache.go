@@ -33,6 +33,7 @@ type entry struct {
 type flight struct {
 	done     chan struct{}
 	values   group
+	cost     int64
 	err      error
 	canceled bool
 }
@@ -76,6 +77,9 @@ func (s *Store) Invalidate(name string) {
 }
 
 func (c *cache) invalidate(names map[string]bool) {
+	if c.options.MaxBytes == 0 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for name := range names {
@@ -91,8 +95,8 @@ func (s *Store) Flush() {
 	c := s.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	clear(c.entries)
-	clear(c.pending)
+	c.entries = make(map[string]*entry)
+	c.pending = make(map[string]*flight)
 	c.age.Init()
 	c.recent.Init()
 	c.stats.Bytes = 0
@@ -102,7 +106,9 @@ func (s *Store) Flush() {
 func (c *cache) remove(e *entry) {
 	delete(c.entries, e.name)
 	c.recent.Remove(e.recent)
-	c.age.Remove(e.age)
+	if e.age != nil {
+		c.age.Remove(e.age)
+	}
 	c.stats.Groups--
 	c.stats.Bytes -= e.cost
 }
@@ -130,33 +136,35 @@ func (c *cache) expire(now time.Time) {
 }
 
 func groupCost(name string, values group) int64 {
-	// Estimate map, list and string overhead, including empty groups and reset keys.
-	cost := int64(256 + len(name))
+	// Even a single record allocates a small map with several slots.
+	const entryBytes, minMapBytes, recordBytes = 320, 384, 96
+	cost := int64(entryBytes + len(name))
+	if len(values) > 0 {
+		cost += max(minMapBytes, int64(len(values))*recordBytes)
+	}
 	for k, v := range values {
-		cost += int64(96 + len(k) + len(v.raw))
+		cost += int64(len(k) + len(v.raw))
 	}
 	return cost
 }
 
-func (c *cache) keep(name string, values group, now time.Time) {
-	if c.options.MaxBytes == 0 {
+func (c *cache) keep(name string, f *flight, now time.Time) {
+	if f.cost > c.options.MaxBytes {
 		return
 	}
-	cost := groupCost(name, values)
-	if cost > c.options.MaxBytes {
-		return
-	}
-	for c.stats.Bytes > c.options.MaxBytes-cost {
+	for c.stats.Bytes > c.options.MaxBytes-f.cost {
 		c.evict(c.recent.Back().Value.(*entry))
 	}
 	// A short group name may be a slice of a much larger request string.
 	name = strings.Clone(name)
-	e := &entry{name: name, values: values, cost: cost, created: now, accessed: now}
+	e := &entry{name: name, values: f.values, cost: f.cost, created: now, accessed: now}
 	e.recent = c.recent.PushFront(e)
-	e.age = c.age.PushFront(e)
+	if c.options.TTL > 0 {
+		e.age = c.age.PushFront(e)
+	}
 	c.entries[name] = e
 	c.stats.Groups++
-	c.stats.Bytes += cost
+	c.stats.Bytes += e.cost
 }
 
 type readFunc func(context.Context, []string) (groups, error)
@@ -232,18 +240,25 @@ func (c *cache) claim(names []string, result groups) ([]string, map[string]*flig
 }
 
 func (c *cache) complete(own []string, waiting map[string]*flight, batch groups, err error, canceled bool) {
+	// Only the loader touches these fields until it closes done.
+	for _, name := range own {
+		f := waiting[name]
+		f.values, f.err, f.canceled = batch[name], err, canceled
+		if err == nil {
+			f.cost = groupCost(name, f.values)
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
 	c.expire(now)
 	for _, name := range own {
 		f := waiting[name]
-		f.values, f.err, f.canceled = batch[name], err, canceled
 		// A writer may have detached this read and started a new one for the same group.
 		if c.pending[name] == f {
 			delete(c.pending, name)
 			if err == nil {
-				c.keep(name, f.values, now)
+				c.keep(name, f, now)
 			}
 		}
 		close(f.done)
